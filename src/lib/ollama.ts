@@ -3,11 +3,11 @@ import http from "node:http";
 import https from "node:https";
 import { Ollama, type ChatRequest } from "ollama";
 import { z } from "zod";
-import { extractBulletPoints } from "./parser";
+import { extractBulletPoints, extractEducationLines } from "./parser";
 import {
   ExtractedDataSchema,
   ExtractedLlmSchema,
-  RewriteFeedbackSchema,
+  RewriteFeedbackLlmSchema,
   type ExtractedData,
   type RewriteFeedback,
 } from "./schemas";
@@ -334,6 +334,12 @@ export async function checkOllamaHealth(
   }
 }
 
+function trimResumeTailForLlm(text: string): string {
+  // Strip trailing References section which adds zero ATS skill signal but slows CPU prompt eval
+  const withoutRefs = text.replace(/\nREFERENCES\b[\s\S]*$/i, "").trim();
+  return withoutRefs.slice(0, 5500);
+}
+
 /**
  * Extracts structured ATS entities using Ollama constrained JSON decoding + Zod v4 validation.
  */
@@ -350,16 +356,17 @@ export async function extractStructuredData(
   const systemPrompt =
     type === "resume"
       ? [
-          "You are a precision ATS Resume Parser.",
-          "Extract structured candidate data strictly from the provided resume text.",
-          "Normalize technical skill names (e.g., 'React.js' -> 'React', 'PostgreSQL/Postgres' -> 'PostgreSQL').",
-          "List up to 20 concise hard_skills, up to 6 soft_skills, and up to 12 domain_keywords. Never invent skills, degrees, or years not supported by the text. Return complete, valid JSON only.",
+          "Extract structured ATS resume JSON strictly from the text.",
+          "Normalize technical skills (e.g., 'React.js' -> 'React', 'Postgres' -> 'PostgreSQL').",
+          "Include up to 20 hard_skills and up to 10 domain_keywords. Return JSON only.",
         ].join(" ")
       : [
-          "You are a precision ATS Job Description Parser.",
-          "Extract required and preferred technical skills (up to 20), domain keywords (up to 12), years of experience, target job titles, and education requirements strictly from the job description.",
-          "Normalize technical skill names consistently. Return complete, valid JSON only.",
+          "Extract structured ATS job description JSON strictly from the text.",
+          "Normalize technical skills. Include up to 20 hard_skills and up to 10 domain_keywords. Return JSON only.",
         ].join(" ");
+
+  const promptText =
+    type === "resume" ? trimResumeTailForLlm(text) : text.slice(0, 4500);
 
   const runChat = async (numPredict: number) =>
     chatStreamToText({
@@ -375,26 +382,26 @@ export async function extractStructuredData(
       },
       messages: [
         { role: "system", content: systemPrompt },
-        { role: "user", content: text.slice(0, 7500) },
+        { role: "user", content: promptText },
       ],
     });
 
-  let content = await runChat(550);
+  let content = await runChat(420);
   let parsed: z.infer<typeof ExtractedLlmSchema>;
   try {
     parsed = parseJsonObject(content, ExtractedLlmSchema);
   } catch {
-    content = await runChat(950);
+    content = await runChat(750);
     parsed = parseJsonObject(content, ExtractedLlmSchema);
   }
 
   return ExtractedDataSchema.parse({
-    hard_skills: parsed.hard_skills.slice(0, 35),
-    soft_skills: parsed.soft_skills.slice(0, 12),
+    hard_skills: parsed.hard_skills.slice(0, 25),
+    soft_skills: [],
     years_of_experience: Math.min(60, Math.max(0, parsed.years_of_experience)),
-    job_titles: parsed.job_titles.slice(0, 10),
-    education: parsed.education.slice(0, 8),
-    domain_keywords: parsed.domain_keywords.slice(0, 20),
+    job_titles: parsed.job_titles.slice(0, 6),
+    education: extractEducationLines(text),
+    domain_keywords: parsed.domain_keywords.slice(0, 12),
     seniority_level: parsed.seniority_level,
     bullet_points: extractBulletPoints(text),
   });
@@ -524,21 +531,32 @@ export async function generateRewriteFeedback(params: {
   model: string;
 }): Promise<RewriteFeedback> {
   const { resumeData, jdData, score, model } = params;
-  const jsonSchema = z.toJSONSchema(RewriteFeedbackSchema) as Record<
+  const jsonSchema = z.toJSONSchema(RewriteFeedbackLlmSchema) as Record<
     string,
     unknown
   >;
 
+  const deterministicStrengths = [
+    ...score.explainability.matchedSkills
+      .slice(0, 3)
+      .map((s) => `Direct technical match on ${s}`),
+    ...score.explainability.formatPassed.slice(0, 2),
+  ].slice(0, 4);
+
+  const deterministicGaps = [
+    ...score.explainability.missingSkills
+      .slice(0, 3)
+      .map((s) => `Add project/experience evidence for ${s}`),
+    ...score.explainability.formatIssues.slice(0, 2),
+  ].slice(0, 4);
+
   const promptPayload = {
     total_score: score.totalScore,
     grade: score.grade,
-    pillar_scores: score.breakdown,
-    matched_skills: score.explainability.matchedSkills.slice(0, 15),
-    conceptual_matches: score.explainability.conceptualMatches.slice(0, 8),
-    missing_skills: score.explainability.missingSkills.slice(0, 12),
-    format_issues: score.explainability.formatIssues.slice(0, 6),
-    target_roles: jdData.job_titles.slice(0, 4),
-    candidate_bullets: resumeData.bullet_points.slice(0, 8),
+    matched_skills: score.explainability.matchedSkills.slice(0, 10),
+    missing_skills: score.explainability.missingSkills.slice(0, 8),
+    target_role: jdData.job_titles[0] ?? "Target Role",
+    candidate_bullets: resumeData.bullet_points.slice(0, 5),
   };
 
   const content = await chatStreamToText({
@@ -548,18 +566,17 @@ export async function generateRewriteFeedback(params: {
     ...(isThinkingModel(model) ? { think: false } : {}),
     options: {
       temperature: 0.2,
-      num_ctx: 2560,
-      num_predict: 650,
+      num_ctx: 2048,
+      num_predict: 420,
       repeat_penalty: 1.15,
     },
     messages: [
       {
         role: "system",
         content: [
-          "You are an expert Technical Recruiter and ATS Resume Coach.",
-          "Given the deterministic ATS score breakdown and candidate bullet points, produce concise, high-signal feedback.",
-          "For rewrite_suggestions, pick up to 3 weak bullets from candidate_bullets that lack metrics or miss JD terminology, and rewrite them concisely using Action + Context + Impact (use [X%] placeholders only when metrics are missing).",
-          "Keep strengths and priority_gaps to 3 short bullets each. Return valid JSON only.",
+          "You are an ATS Resume Coach.",
+          "Write a 1-2 sentence overall_verdict and up to 2 concise bullet rewrites (Action + Context + Impact; use [X%] placeholders only if metrics are missing).",
+          "Return valid JSON only.",
         ].join(" "),
       },
       {
@@ -569,12 +586,12 @@ export async function generateRewriteFeedback(params: {
     ],
   });
 
-  const parsed = parseJsonObject(content, RewriteFeedbackSchema);
+  const parsed = parseJsonObject(content, RewriteFeedbackLlmSchema);
   return {
     overall_verdict: parsed.overall_verdict,
-    strengths: parsed.strengths.slice(0, 5),
-    priority_gaps: parsed.priority_gaps.slice(0, 5),
-    rewrite_suggestions: parsed.rewrite_suggestions.slice(0, 4),
+    strengths: deterministicStrengths,
+    priority_gaps: deterministicGaps,
+    rewrite_suggestions: parsed.rewrite_suggestions.slice(0, 2),
   };
 }
 

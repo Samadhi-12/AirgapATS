@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   auditAtsFormat,
   extractBulletPoints,
+  extractEducationLines,
   normalizeExtractedText,
   parseResumeFile,
 } from "../parser";
@@ -91,18 +92,32 @@ describe("auditAtsFormat", () => {
 });
 
 describe("extractBulletPoints", () => {
-  it("extracts verbatim bullet points while ignoring short headers", () => {
+  it("extracts wrapped multi-line bullet points while ignoring short headers", () => {
     const text = `
       Experience
       - Short
-      - Built distributed PyTorch inference service reducing p95 latency by 38%.
+      - Built distributed PyTorch inference service reducing p95 latency by 38%
+      across 120 daily production microservices.
       • Automated Airflow + dbt feature pipelines across 12M daily events.
       1. Mentored 4 junior data scientists on experiment design and causal inference.
+      CERTIFICATIONS
+      MongoDB Python Developer Path
     `;
     const bullets = extractBulletPoints(text);
     expect(bullets).toHaveLength(3);
-    expect(bullets[0]).toContain("PyTorch");
+    expect(bullets[0]).toContain("across 120 daily production microservices.");
     expect(bullets[2]).toContain("Mentored 4 junior");
+  });
+
+  it("extracts degree and certification lines deterministically", () => {
+    const text = `
+      EDUCATION
+      Bachelor of Information and Communication Technology (BICT) Honours
+      MongoDB Python Developer Path – MongoDB 2026
+    `;
+    const edu = extractEducationLines(text);
+    expect(edu).toHaveLength(1);
+    expect(edu[0]).toContain("BICT");
   });
 });
 

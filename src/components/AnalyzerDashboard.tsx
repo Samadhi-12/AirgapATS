@@ -329,6 +329,14 @@ export function AnalyzerDashboard() {
     [resumeText]
   );
 
+  const fastInstalledModel = useMemo(
+    () =>
+      health?.chatModels?.find((m) => /0\.5b|1b|1\.5b|1\.7b|2b|3b|mini/i.test(m)) ??
+      null,
+    [health]
+  );
+  const isHeavyCpuModel = /7b|8b|9b/i.test(selectedModel);
+
   const handleSelectFile = (file: File | null) => {
     if (!file) {
       setResumeFile(null);
@@ -1199,6 +1207,25 @@ export function AnalyzerDashboard() {
               >
                 <XCircle className="h-5 w-5 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>{serverError}</span>
+              </div>
+            )}
+
+            {isHeavyCpuModel && (
+              <div className="rounded-xl ats-subtle px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <strong>CPU Note:</strong>{" "}
+                  <code>{selectedModel}</code> runs at ~3 tokens/sec on CPU
+                  (~2–4 min total; score appears before rewrites finish).
+                </span>
+                {fastInstalledModel && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedModel(fastInstalledModel)}
+                    className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-2.5 py-1.5 font-semibold hover:opacity-85 min-h-[32px]"
+                  >
+                    Switch to {fastInstalledModel} (~20s)
+                  </button>
+                )}
               </div>
             )}
 

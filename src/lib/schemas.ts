@@ -16,12 +16,7 @@ export const ExtractedLlmSchema = z.object({
   hard_skills: z
     .array(z.string())
     .describe(
-      "Up to 30 normalized technical skills, languages, frameworks, ML libraries, cloud services, databases, and tools"
-    ),
-  soft_skills: z
-    .array(z.string())
-    .describe(
-      "Up to 10 soft skills such as leadership, stakeholder communication, mentoring, cross-functional collaboration"
+      "Up to 22 normalized technical skills, languages, frameworks, ML libraries, cloud services, databases, and tools"
     ),
   years_of_experience: z
     .number()
@@ -33,22 +28,19 @@ export const ExtractedLlmSchema = z.object({
   job_titles: z
     .array(z.string())
     .describe(
-      "Up to 10 job titles held in the resume or target role titles in the job description"
-    ),
-  education: z
-    .array(z.string())
-    .describe(
-      "Up to 8 academic degrees, fields of study, and professional certifications"
+      "Up to 6 job titles held in the resume or target role titles in the job description"
     ),
   domain_keywords: z
     .array(z.string())
     .describe(
-      "Up to 20 domain concepts, methodologies, and technical practices (e.g., MLOps, A/B testing, CI/CD, distributed systems)"
+      "Up to 10 domain concepts, methodologies, and technical practices (e.g., MLOps, A/B testing, CI/CD, REST API)"
     ),
   seniority_level: SeniorityLevelSchema.describe("Inferred seniority level"),
 });
 
 export const ExtractedDataSchema = ExtractedLlmSchema.extend({
+  soft_skills: z.array(z.string()).default([]),
+  education: z.array(z.string()).default([]),
   bullet_points: z
     .array(z.string())
     .default([])
@@ -82,23 +74,26 @@ export const RewriteSuggestionSchema = z.object({
 
 export type RewriteSuggestion = z.infer<typeof RewriteSuggestionSchema>;
 
-export const RewriteFeedbackSchema = z.object({
+export const RewriteFeedbackLlmSchema = z.object({
   overall_verdict: z
     .string()
-    .describe(
-      "Concise 2-3 sentence executive summary explaining the candidate's fit and score"
-    ),
-  strengths: z
-    .array(z.string())
-    .describe("Up to 5 top concrete strengths aligning with the target role"),
-  priority_gaps: z
-    .array(z.string())
-    .describe("Up to 5 highest-impact gaps or improvements to prioritize"),
+    .describe("Concise 1-2 sentence executive summary of candidate fit"),
   rewrite_suggestions: z
     .array(RewriteSuggestionSchema)
     .describe(
-      "Up to 4 concrete rewrite suggestions for weak or under-quantified resume bullets"
+      "Up to 2 high-impact rewrite suggestions for weak or unquantified bullets"
     ),
+});
+
+export const RewriteFeedbackSchema = RewriteFeedbackLlmSchema.extend({
+  strengths: z
+    .array(z.string())
+    .default([])
+    .describe("Top concrete strengths aligning with the target role"),
+  priority_gaps: z
+    .array(z.string())
+    .default([])
+    .describe("Highest-impact gaps or improvements to prioritize"),
 });
 
 export type RewriteFeedback = z.infer<typeof RewriteFeedbackSchema>;

@@ -261,22 +261,74 @@ export function extractUrlsFromText(text: string): string[] {
 }
 
 /**
- * Deterministically extracts bullet points verbatim from resume or JD text in <1ms.
+ * Deterministically extracts bullet points verbatim (including wrapped continuation lines) in <1ms.
  */
 export function extractBulletPoints(text: string, maxBullets = 15): string[] {
   const lines = text.split("\n");
   const bullets: string[] = [];
+  let currentBullet = "";
+
+  const flushBullet = () => {
+    const cleaned = currentBullet.replace(/\s+/g, " ").trim();
+    if (cleaned.length >= 25 && cleaned.length <= 360) {
+      bullets.push(cleaned);
+    }
+    currentBullet = "";
+  };
+
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
-    const match = trimmed.match(/^(?:[-•*▪‣–—]|\d+[.)])\s+(.+)$/);
-    if (!match?.[1]) continue;
-    const cleaned = match[1].trim();
-    if (cleaned.length >= 25 && cleaned.length <= 320) {
-      bullets.push(cleaned);
+    if (!trimmed) {
+      if (currentBullet) flushBullet();
+      continue;
+    }
+
+    const bulletMatch = trimmed.match(/^(?:[-•*▪‣–—]|\d+[.)])\s+(.+)$/);
+    if (bulletMatch?.[1]) {
+      if (currentBullet) flushBullet();
+      currentBullet = bulletMatch[1].trim();
       if (bullets.length >= maxBullets) break;
+      continue;
+    }
+
+    // Stop continuation if line looks like a section header or metadata line
+    const isLikelyHeader =
+      /^[A-Z][A-Z\s&/]{3,}$/.test(trimmed) ||
+      /^(?:tech stack|repositories|live|credly|education|skills|projects|certifications|references)\b/i.test(
+        trimmed
+      );
+    if (isLikelyHeader) {
+      if (currentBullet) flushBullet();
+      continue;
+    }
+
+    if (currentBullet && currentBullet.length < 300) {
+      currentBullet += ` ${trimmed}`;
     }
   }
-  return bullets;
+
+  if (currentBullet && bullets.length < maxBullets) {
+    flushBullet();
+  }
+
+  return bullets.slice(0, maxBullets);
+}
+
+/**
+ * Deterministically extracts degree/certification lines so the local LLM spends zero tokens on them.
+ */
+export function extractEducationLines(text: string, maxItems = 6): string[] {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const degreePattern =
+    /\b(b\.?s\.?|b\.?a\.?|b\.?tech|b\.?eng|bict|m\.?s\.?|m\.?a\.?|m\.?tech|mba|ph\.?d\.?|bachelor|master|doctorate|diploma|certification|certified|advanced level)\b/i;
+  const results: string[] = [];
+  for (const line of lines) {
+    if (line.length <= 160 && degreePattern.test(line)) {
+      results.push(line);
+      if (results.length >= maxItems) break;
+    }
+  }
+  return results;
 }
 
 /**
