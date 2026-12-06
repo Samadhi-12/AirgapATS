@@ -259,6 +259,25 @@ export function extractUrlsFromText(text: string): string[] {
 }
 
 /**
+ * Deterministically extracts bullet points verbatim from resume or JD text in <1ms.
+ */
+export function extractBulletPoints(text: string, maxBullets = 15): string[] {
+  const lines = text.split("\n");
+  const bullets: string[] = [];
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    const match = trimmed.match(/^(?:[-•*▪‣–—]|\d+[.)])\s+(.+)$/);
+    if (!match?.[1]) continue;
+    const cleaned = match[1].trim();
+    if (cleaned.length >= 25 && cleaned.length <= 320) {
+      bullets.push(cleaned);
+      if (bullets.length >= maxBullets) break;
+    }
+  }
+  return bullets;
+}
+
+/**
  * Runs deterministic, fully auditable ATS format and content-structure checks (100 points total).
  */
 export function auditAtsFormat(

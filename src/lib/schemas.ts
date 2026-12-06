@@ -12,14 +12,16 @@ export const SeniorityLevelSchema = z.enum([
 
 export type SeniorityLevel = z.infer<typeof SeniorityLevelSchema>;
 
-export const ExtractedDataSchema = z.object({
+export const ExtractedLlmSchema = z.object({
   hard_skills: z
     .array(z.string())
+    .max(30)
     .describe(
       "Normalized technical skills, languages, frameworks, ML libraries, cloud services, databases, and tools"
     ),
   soft_skills: z
     .array(z.string())
+    .max(12)
     .describe(
       "Soft skills such as leadership, stakeholder communication, mentoring, cross-functional collaboration"
     ),
@@ -30,21 +32,28 @@ export const ExtractedDataSchema = z.object({
     .describe("Estimated total years of relevant professional experience (0 if unspecified)"),
   job_titles: z
     .array(z.string())
+    .max(10)
     .describe("Job titles held in the resume or target role titles in the job description"),
   education: z
     .array(z.string())
+    .max(8)
     .describe("Academic degrees, fields of study, and professional certifications"),
   domain_keywords: z
     .array(z.string())
+    .max(20)
     .describe(
       "Domain concepts, methodologies, and technical practices (e.g., MLOps, A/B testing, CI/CD, distributed systems)"
     ),
   seniority_level: SeniorityLevelSchema.describe("Inferred seniority level"),
+});
+
+export const ExtractedDataSchema = ExtractedLlmSchema.extend({
   bullet_points: z
     .array(z.string())
     .max(15)
+    .default([])
     .describe(
-      "Up to 15 key achievement or responsibility bullet statements extracted verbatim or near-verbatim"
+      "Up to 15 key achievement or responsibility bullet statements extracted deterministically"
     ),
 });
 

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { auditAtsFormat, normalizeExtractedText, parseResumeFile } from "../parser";
+import {
+  auditAtsFormat,
+  extractBulletPoints,
+  normalizeExtractedText,
+  parseResumeFile,
+} from "../parser";
 
 describe("normalizeExtractedText", () => {
   it("normalizes ligatures, CRLF, and redundant whitespace", () => {
@@ -78,6 +83,22 @@ describe("auditAtsFormat", () => {
     });
     expect(audit.score).toBeLessThan(20);
     expect(audit.issues.length).toBeGreaterThan(3);
+  });
+});
+
+describe("extractBulletPoints", () => {
+  it("extracts verbatim bullet points while ignoring short headers", () => {
+    const text = `
+      Experience
+      - Short
+      - Built distributed PyTorch inference service reducing p95 latency by 38%.
+      • Automated Airflow + dbt feature pipelines across 12M daily events.
+      1. Mentored 4 junior data scientists on experiment design and causal inference.
+    `;
+    const bullets = extractBulletPoints(text);
+    expect(bullets).toHaveLength(3);
+    expect(bullets[0]).toContain("PyTorch");
+    expect(bullets[2]).toContain("Mentored 4 junior");
   });
 });
 

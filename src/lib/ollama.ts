@@ -3,10 +3,12 @@ import { Ollama } from "ollama";
 import { z } from "zod";
 import {
   ExtractedDataSchema,
+  ExtractedLlmSchema,
   RewriteFeedbackSchema,
   type ExtractedData,
   type RewriteFeedback,
 } from "./schemas";
+import { extractBulletPoints } from "./parser";
 import type { AtsScoreResult } from "./scorer";
 
 export const DEFAULT_OLLAMA_HOST =
@@ -141,6 +143,10 @@ export async function checkOllamaHealth(
   }
 }
 
+function isThinkingModel(model: string): boolean {
+  return /^(?:qwen3|deepseek-r1|gpt-oss)/i.test(model);
+}
+
 /**
  * Extracts structured ATS entities using Ollama constrained JSON decoding + Zod v4 validation.
  */
@@ -149,7 +155,7 @@ export async function extractStructuredData(
   type: "resume" | "jd",
   model: string
 ): Promise<ExtractedData> {
-  const jsonSchema = z.toJSONSchema(ExtractedDataSchema) as Record<
+  const jsonSchema = z.toJSONSchema(ExtractedLlmSchema) as Record<
     string,
     unknown
   >;
@@ -160,12 +166,11 @@ export async function extractStructuredData(
           "You are a precision ATS Resume Parser.",
           "Extract structured candidate data strictly from the provided resume text.",
           "Normalize technical skill names (e.g., 'React.js' -> 'React', 'PostgreSQL/Postgres' -> 'PostgreSQL').",
-          "Extract up to 15 actual achievement or responsibility bullet points verbatim or near-verbatim.",
-          "Never invent skills, degrees, or years not supported by the text. Return valid JSON only.",
+          "Keep hard_skills and soft_skills distinct and concise. Never invent skills, degrees, or years not supported by the text. Return valid JSON only.",
         ].join(" ")
       : [
           "You are a precision ATS Job Description Parser.",
-          "Extract required and preferred technical skills, domain keywords, years of experience, target job titles, education requirements, and key responsibilities strictly from the job description.",
+          "Extract required and preferred technical skills, domain keywords, years of experience, target job titles, and education requirements strictly from the job description.",
           "Normalize technical skill names consistently. Return valid JSON only.",
         ].join(" ");
 
@@ -173,16 +178,20 @@ export async function extractStructuredData(
     model,
     format: jsonSchema,
     keep_alive: KEEP_ALIVE,
-    options: { temperature: 0, num_ctx: 8192 },
+    ...(isThinkingModel(model) ? { think: false } : {}),
+    options: { temperature: 0, num_ctx: 4096, num_predict: 1500 },
     messages: [
       { role: "system", content: systemPrompt },
-      { role: "user", content: text.slice(0, 16000) },
+      { role: "user", content: text.slice(0, 12000) },
     ],
   });
 
   const cleaned = stripThinkAndFences(response.message.content);
-  const parsed = JSON.parse(cleaned);
-  return ExtractedDataSchema.parse(parsed);
+  const parsed = ExtractedLlmSchema.parse(JSON.parse(cleaned));
+  return ExtractedDataSchema.parse({
+    ...parsed,
+    bullet_points: extractBulletPoints(text),
+  });
 }
 
 /**
@@ -304,7 +313,8 @@ export async function generateRewriteFeedback(params: {
     model,
     format: jsonSchema,
     keep_alive: KEEP_ALIVE,
-    options: { temperature: 0.2, num_ctx: 8192 },
+    ...(isThinkingModel(model) ? { think: false } : {}),
+    options: { temperature: 0.2, num_ctx: 4096, num_predict: 1500 },
     messages: [
       {
         role: "system",
