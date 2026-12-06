@@ -369,22 +369,22 @@ export async function extractStructuredData(
       ...(isThinkingModel(model) ? { think: false } : {}),
       options: {
         temperature: 0,
-        num_ctx: 4096,
+        num_ctx: 2560,
         num_predict: numPredict,
         repeat_penalty: 1.15,
       },
       messages: [
         { role: "system", content: systemPrompt },
-        { role: "user", content: text.slice(0, 12000) },
+        { role: "user", content: text.slice(0, 7500) },
       ],
     });
 
-  let content = await runChat(900);
+  let content = await runChat(550);
   let parsed: z.infer<typeof ExtractedLlmSchema>;
   try {
     parsed = parseJsonObject(content, ExtractedLlmSchema);
   } catch {
-    content = await runChat(1400);
+    content = await runChat(950);
     parsed = parseJsonObject(content, ExtractedLlmSchema);
   }
 
@@ -548,8 +548,8 @@ export async function generateRewriteFeedback(params: {
     ...(isThinkingModel(model) ? { think: false } : {}),
     options: {
       temperature: 0.2,
-      num_ctx: 4096,
-      num_predict: 1000,
+      num_ctx: 2560,
+      num_predict: 650,
       repeat_penalty: 1.15,
     },
     messages: [
@@ -558,8 +558,8 @@ export async function generateRewriteFeedback(params: {
         content: [
           "You are an expert Technical Recruiter and ATS Resume Coach.",
           "Given the deterministic ATS score breakdown and candidate bullet points, produce concise, high-signal feedback.",
-          "For rewrite_suggestions, pick up to 4 real bullets from candidate_bullets that lack metrics or miss JD terminology, and rewrite them using the Action + Context + Quantifiable Impact pattern (use bracketed placeholders like [X%] only when the metric is missing—never fabricate fake numbers).",
-          "Return valid JSON only.",
+          "For rewrite_suggestions, pick up to 3 weak bullets from candidate_bullets that lack metrics or miss JD terminology, and rewrite them concisely using Action + Context + Impact (use [X%] placeholders only when metrics are missing).",
+          "Keep strengths and priority_gaps to 3 short bullets each. Return valid JSON only.",
         ].join(" "),
       },
       {

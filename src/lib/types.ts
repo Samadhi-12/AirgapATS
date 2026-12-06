@@ -44,6 +44,28 @@ export interface AnalyzeResponse {
   feedback: RewriteFeedback;
 }
 
+export type AnalyzeStreamEvent =
+  | {
+      type: "stage";
+      stage: "parse" | "jd" | "resume" | "embed" | "score" | "rewrites";
+      status: "running" | "done";
+      label: string;
+      elapsedMs?: number;
+    }
+  | {
+      type: "partial";
+      data: AnalyzeResponse;
+    }
+  | {
+      type: "complete";
+      data: AnalyzeResponse;
+    }
+  | {
+      type: "error";
+      error: string;
+      status?: number;
+    };
+
 export interface HistoryEntry {
   analysisId: string;
   timestamp: string;
@@ -54,3 +76,9 @@ export interface HistoryEntry {
   chatModel: string;
 }
 
+export interface StructuredJobDescription {
+  jobRole: string;
+  jobOverview: string;
+  jobResponsibilities: string;
+  jobRequirements: string;
+}

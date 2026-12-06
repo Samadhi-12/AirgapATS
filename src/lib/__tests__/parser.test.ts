@@ -5,6 +5,10 @@ import {
   normalizeExtractedText,
   parseResumeFile,
 } from "../parser";
+import {
+  assembleJobDescription,
+  splitRawJobDescription,
+} from "../sampleData";
 
 describe("normalizeExtractedText", () => {
   it("normalizes ligatures, CRLF, and redundant whitespace", () => {
@@ -145,6 +149,31 @@ describe("PDF parsing and forensics", () => {
     expect(parsed.pdfForensics?.totalPages).toBe(1);
     expect(parsed.pdfForensics?.imageCount).toBe(0);
     expect(parsed.pdfForensics?.multiColumnRisk).toBe(false);
+  });
+});
+
+describe("structured job description helpers", () => {
+  it("splits and re-assembles raw job descriptions into Role, Description, Responsibilities, and Requirements", () => {
+    const raw = `Senior Software Engineer
+Build scalable developer tooling.
+
+Responsibilities
+- Design TypeScript APIs
+- Mentor engineers
+
+Requirements & Qualifications
+- 4+ years TypeScript & Node.js
+- PostgreSQL & Docker`;
+
+    const split = splitRawJobDescription(raw);
+    expect(split.jobRole).toBe("Senior Software Engineer");
+    expect(split.jobOverview).toContain("Build scalable");
+    expect(split.jobResponsibilities).toContain("Design TypeScript APIs");
+    expect(split.jobRequirements).toContain("4+ years TypeScript");
+
+    const assembled = assembleJobDescription(split);
+    expect(assembled).toContain("Job Role: Senior Software Engineer");
+    expect(assembled).toContain("Requirements & Qualifications:");
   });
 });
 

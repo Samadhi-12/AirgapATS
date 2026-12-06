@@ -27,9 +27,19 @@ import {
   Upload,
   XCircle,
 } from "lucide-react";
-import { SAMPLE_JD_TEXT, SAMPLE_RESUME_TEXT } from "@/lib/sampleData";
+import {
+  assembleJobDescription,
+  SAMPLE_CASES,
+  splitRawJobDescription,
+  type SampleCase,
+} from "@/lib/sampleData";
 import type { ScoringPreset } from "@/lib/schemas";
-import type { AnalyzeResponse, HealthResponse, HistoryEntry } from "@/lib/types";
+import type {
+  AnalyzeResponse,
+  AnalyzeStreamEvent,
+  HealthResponse,
+  HistoryEntry,
+} from "@/lib/types";
 import { ScoreRing } from "./ScoreRing";
 
 const HISTORY_STORAGE_KEY = "airgap_ats_history_v1";
@@ -144,9 +154,36 @@ function triggerDownload(filename: string, content: string, mime: string): void 
   URL.revokeObjectURL(url);
 }
 
+interface PipelineStepState {
+  stage: "parse" | "jd" | "resume" | "embed" | "score" | "rewrites";
+  label: string;
+  status: "pending" | "running" | "done";
+  elapsedMs?: number;
+}
+
+const INITIAL_PIPELINE_STEPS: PipelineStepState[] = [
+  { stage: "parse", label: "Parse resume & ATS format audit", status: "pending" },
+  { stage: "jd", label: "Extract Job Description & cache check", status: "pending" },
+  { stage: "resume", label: "Extract candidate skills & experience", status: "pending" },
+  { stage: "embed", label: "Compute semantic vector embeddings", status: "pending" },
+  { stage: "score", label: "Calculate explainable 0–100 score", status: "pending" },
+  { stage: "rewrites", label: "Generate grounded bullet rewrites", status: "pending" },
+];
+
+function formatModelLabel(modelName: string): string {
+  if (/0\.5b|1b|1\.5b|3b|mini/i.test(modelName)) {
+    return `${modelName} (Fast CPU)`;
+  }
+  if (/7b|8b|9b/i.test(modelName)) {
+    return `${modelName} (High Accuracy · ~1–3m CPU)`;
+  }
+  return modelName;
+}
+
 export function AnalyzerDashboard() {
   const formId = useId();
-  const jdTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const jobRoleInputRef = useRef<HTMLInputElement>(null);
+  const jobRequirementsRef = useRef<HTMLTextAreaElement>(null);
   const resumeTextareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -158,16 +195,27 @@ export function AnalyzerDashboard() {
   const [inputMode, setInputMode] = useState<"file" | "text">("file");
   const [resumeFile, setResumeFile] = useState<File | null>(null);
   const [resumeText, setResumeText] = useState("");
-  const [jobDescription, setJobDescription] = useState("");
+  const [jobRole, setJobRole] = useState("");
+  const [jobOverview, setJobOverview] = useState("");
+  const [jobResponsibilities, setJobResponsibilities] = useState("");
+  const [jobRequirements, setJobRequirements] = useState("");
+  const [rawJdPaste, setRawJdPaste] = useState("");
   const [preset, setPreset] = useState<ScoringPreset>("balanced");
   const [includeRewrites, setIncludeRewrites] = useState(true);
 
-  const [jdError, setJdError] = useState<string | null>(null);
+  const [jobRoleError, setJobRoleError] = useState<string | null>(null);
+  const [jobRequirementsError, setJobRequirementsError] = useState<string | null>(
+    null
+  );
   const [resumeError, setResumeError] = useState<string | null>(null);
   const [serverError, setServerError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>("");
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [pipelineSteps, setPipelineSteps] = useState<PipelineStepState[]>(
+    INITIAL_PIPELINE_STEPS
+  );
   const [result, setResult] = useState<AnalyzeResponse | null>(null);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const history = useSyncExternalStore(
@@ -251,9 +299,29 @@ export function AnalyzerDashboard() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!isAnalyzing) return;
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isAnalyzing]);
+
+  const assembledJd = useMemo(
+    () =>
+      assembleJobDescription({
+        jobRole,
+        jobOverview,
+        jobResponsibilities,
+        jobRequirements,
+      }),
+    [jobRole, jobOverview, jobResponsibilities, jobRequirements]
+  );
+
   const jdWordCount = useMemo(
-    () => jobDescription.trim().split(/\s+/).filter(Boolean).length,
-    [jobDescription]
+    () => assembledJd.trim().split(/\s+/).filter(Boolean).length,
+    [assembledJd]
   );
 
   const resumeWordCount = useMemo(
@@ -298,18 +366,33 @@ export function AnalyzerDashboard() {
     setResumeError(null);
   };
 
-  const handleLoadSample = () => {
+  const handleLoadSample = (caseId: SampleCase["id"]) => {
+    const sample = SAMPLE_CASES[caseId];
     setInputMode("text");
     setResumeFile(null);
-    setResumeText(SAMPLE_RESUME_TEXT);
-    setJobDescription(SAMPLE_JD_TEXT);
-    setPreset("data_science");
+    setResumeText(sample.resumeText);
+    setJobRole(sample.jd.jobRole);
+    setJobOverview(sample.jd.jobOverview);
+    setJobResponsibilities(sample.jd.jobResponsibilities);
+    setJobRequirements(sample.jd.jobRequirements);
+    setPreset(sample.preset);
     setResumeError(null);
-    setJdError(null);
+    setJobRoleError(null);
+    setJobRequirementsError(null);
     setServerError(null);
-    setStatusMessage(
-      "Loaded sample Senior Data Scientist resume and job description."
-    );
+    setStatusMessage(`Loaded ${sample.label} resume and structured job description.`);
+  };
+
+  const handleAutoSplitJd = () => {
+    if (!rawJdPaste.trim()) return;
+    const split = splitRawJobDescription(rawJdPaste);
+    if (split.jobRole) setJobRole(split.jobRole);
+    if (split.jobOverview) setJobOverview(split.jobOverview);
+    if (split.jobResponsibilities) setJobResponsibilities(split.jobResponsibilities);
+    if (split.jobRequirements) setJobRequirements(split.jobRequirements);
+    setJobRoleError(null);
+    setJobRequirementsError(null);
+    setStatusMessage("Split pasted job description into structured fields.");
   };
 
   const validateInputs = (): boolean => {
@@ -336,14 +419,22 @@ export function AnalyzerDashboard() {
       }
     }
 
-    if (jobDescription.trim().length < 40) {
-      setJdError(
-        "Enter a Job Description with at least 40 characters to benchmark against."
+    if (jobRole.trim().length < 2) {
+      setJobRoleError("Enter the target Job Role / Title (e.g., Senior Software Engineer).");
+      valid = false;
+      if (!firstInvalid) firstInvalid = jobRoleInputRef.current;
+    } else {
+      setJobRoleError(null);
+    }
+
+    if (jobRequirements.trim().length < 20 && assembledJd.trim().length < 40) {
+      setJobRequirementsError(
+        "Enter the required skills and qualifications (at least 20 characters)."
       );
       valid = false;
-      if (!firstInvalid) firstInvalid = jdTextareaRef.current;
+      if (!firstInvalid) firstInvalid = jobRequirementsRef.current;
     } else {
-      setJdError(null);
+      setJobRequirementsError(null);
     }
 
     if (!valid && firstInvalid) {
@@ -361,6 +452,14 @@ export function AnalyzerDashboard() {
     }
 
     setIsAnalyzing(true);
+    setElapsedSeconds(0);
+    setPipelineSteps(
+      INITIAL_PIPELINE_STEPS.filter(
+        (s) => includeRewrites || s.stage !== "rewrites"
+      ).map((step, idx) =>
+        idx === 0 ? { ...step, status: "running" } : { ...step, status: "pending" }
+      )
+    );
     setStatusMessage(
       "Running local parsing, structured extraction, and semantic vector matching via Ollama..."
     );
@@ -375,9 +474,14 @@ export function AnalyzerDashboard() {
       } else {
         payload.append("resumeText", resumeText);
       }
-      payload.append("jobDescription", jobDescription);
+      payload.append("jobRole", jobRole);
+      payload.append("jobOverview", jobOverview);
+      payload.append("jobResponsibilities", jobResponsibilities);
+      payload.append("jobRequirements", jobRequirements);
+      payload.append("jobDescription", assembledJd);
       payload.append("preset", preset);
       payload.append("includeRewrites", String(includeRewrites));
+      payload.append("stream", "true");
       if (selectedModel) {
         payload.append("model", selectedModel);
       }
@@ -388,8 +492,9 @@ export function AnalyzerDashboard() {
         signal: controller.signal,
       });
 
-      const data = await response.json();
-      if (!response.ok) {
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!response.ok || !contentType.includes("ndjson")) {
+        const data = await response.json();
         throw new Error(
           typeof data?.error === "string"
             ? data.error
@@ -397,28 +502,73 @@ export function AnalyzerDashboard() {
         );
       }
 
-      const analyzed = data as AnalyzeResponse;
-      setResult(analyzed);
-      setStatusMessage(
-        `Analysis complete. Score: ${analyzed.score.totalScore} out of 100 (${analyzed.score.grade}).`
-      );
+      const reader = response.body?.getReader();
+      if (!reader) {
+        throw new Error("Streaming response body is unavailable.");
+      }
 
-      const newEntry: HistoryEntry = {
-        analysisId: analyzed.analysisId,
-        timestamp: analyzed.timestamp,
-        fileName: analyzed.fileName,
-        targetRole:
-          analyzed.jdData.job_titles[0] ||
-          jobDescription.trim().split("\n")[0]?.slice(0, 48) ||
-          "Target Role",
-        totalScore: analyzed.score.totalScore,
-        grade: analyzed.score.grade,
-        chatModel: analyzed.modelsUsed.chatModel,
-      };
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finalResult: AnalyzeResponse | null = null;
 
-      writeHistorySnapshot([newEntry, ...history]);
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
 
-      void fetchHealth(selectedModel);
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const event = JSON.parse(trimmed) as AnalyzeStreamEvent;
+
+          if (event.type === "stage") {
+            setPipelineSteps((prev) =>
+              prev.map((step) =>
+                step.stage === event.stage
+                  ? {
+                      ...step,
+                      status: event.status,
+                      label: event.label,
+                      elapsedMs: event.elapsedMs,
+                    }
+                  : step
+              )
+            );
+            setStatusMessage(event.label);
+          } else if (event.type === "partial") {
+            setResult(event.data);
+          } else if (event.type === "complete") {
+            finalResult = event.data;
+            setResult(event.data);
+          } else if (event.type === "error") {
+            throw new Error(event.error);
+          }
+        }
+      }
+
+      if (finalResult) {
+        setStatusMessage(
+          `Analysis complete. Score: ${finalResult.score.totalScore} out of 100 (${finalResult.score.grade}).`
+        );
+
+        const newEntry: HistoryEntry = {
+          analysisId: finalResult.analysisId,
+          timestamp: finalResult.timestamp,
+          fileName: finalResult.fileName,
+          targetRole:
+            jobRole.trim() ||
+            finalResult.jdData.job_titles[0] ||
+            "Target Role",
+          totalScore: finalResult.score.totalScore,
+          grade: finalResult.score.grade,
+          chatModel: finalResult.modelsUsed.chatModel,
+        };
+
+        writeHistorySnapshot([newEntry, ...history]);
+        void fetchHealth(selectedModel);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         setStatusMessage("Analysis canceled.");
@@ -461,8 +611,8 @@ export function AnalyzerDashboard() {
     setStatusMessage("Cleared local analysis history.");
   };
 
-  const jdErrorId = `${formId}-jd-error`;
-  const jdHintId = `${formId}-jd-hint`;
+  const jobRoleErrorId = `${formId}-role-error`;
+  const jobReqErrorId = `${formId}-req-error`;
   const resumeErrorId = `${formId}-resume-error`;
   const resumeHintId = `${formId}-resume-hint`;
 
@@ -546,7 +696,7 @@ export function AnalyzerDashboard() {
                 {health?.chatModels?.length ? (
                   health.chatModels.map((modelName) => (
                     <option key={modelName} value={modelName}>
-                      {modelName}
+                      {formatModelLabel(modelName)}
                     </option>
                   ))
                 ) : (
@@ -615,14 +765,24 @@ export function AnalyzerDashboard() {
                 <code>{health?.host ?? "http://127.0.0.1:11434"}</code>.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={handleLoadSample}
-              className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-default)] px-3.5 py-2 text-xs font-semibold hover:opacity-85 min-h-[40px]"
-            >
-              <Sparkles className="h-4 w-4" aria-hidden="true" />
-              Load Sample Data Scientist Case
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => handleLoadSample("software_engineer")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] px-3 py-2 text-xs font-semibold hover:opacity-85 min-h-[40px]"
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                Load Sample: Software Engineer
+              </button>
+              <button
+                type="button"
+                onClick={() => handleLoadSample("data_scientist")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] px-3 py-2 text-xs font-semibold hover:opacity-85 min-h-[40px]"
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                Load Sample: Data Scientist
+              </button>
+            </div>
           </div>
 
           <form
@@ -798,66 +958,179 @@ export function AnalyzerDashboard() {
                 )}
               </div>
 
-              {/* Right Column: Job Description + Scoring Preset */}
+              {/* Right Column: Structured Job Description Fields + Scoring Preset */}
               <div className="space-y-4">
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold">
+                    Target Job Description
+                  </span>
+                  <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                    {jdWordCount} words total
+                  </span>
+                </div>
+
+                <details className="rounded-xl ats-subtle px-3.5 py-2.5 text-xs">
+                  <summary className="cursor-pointer font-semibold">
+                    Quick-paste &amp; auto-split a full job posting (optional)
+                  </summary>
+                  <div className="mt-2.5 space-y-2">
                     <label
-                      htmlFor={`${formId}-jd`}
-                      className="text-sm font-semibold"
+                      htmlFor={`${formId}-raw-jd`}
+                      className="block text-[var(--text-muted)]"
                     >
-                      Target Job Description <span aria-hidden="true">*</span>
+                      Paste a full job posting below and click Auto-Split to fill
+                      the 4 fields:
                     </label>
-                    <span className="text-xs text-[var(--text-muted)] tabular-nums">
-                      {jdWordCount} words
-                    </span>
+                    <textarea
+                      id={`${formId}-raw-jd`}
+                      rows={3}
+                      value={rawJdPaste}
+                      onChange={(e) => setRawJdPaste(e.target.value)}
+                      placeholder="Paste full job description text..."
+                      className="ats-input w-full rounded-lg p-2 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAutoSplitJd}
+                      className="rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-3 py-1.5 text-xs font-semibold hover:opacity-85 min-h-[34px]"
+                    >
+                      Auto-Split into Fields
+                    </button>
                   </div>
-                  <p
-                    id={jdHintId}
-                    className="text-xs text-[var(--text-muted)] mb-1.5"
+                </details>
+
+                {/* 1. Job Role */}
+                <div>
+                  <label
+                    htmlFor={`${formId}-job-role`}
+                    className="block text-xs font-semibold mb-1"
                   >
-                    Repeated runs against the same JD reuse cached local
-                    extractions &amp; embeddings automatically.
-                  </p>
-                  <textarea
-                    ref={jdTextareaRef}
-                    id={`${formId}-jd`}
-                    name="jobDescription"
-                    rows={9}
+                    Job Role / Target Title <span aria-hidden="true">*</span>
+                  </label>
+                  <input
+                    ref={jobRoleInputRef}
+                    id={`${formId}-job-role`}
+                    name="jobRole"
+                    type="text"
                     required
-                    minLength={40}
-                    value={jobDescription}
+                    value={jobRole}
                     onChange={(e) => {
-                      setJobDescription(e.target.value);
-                      if (e.target.value.trim().length >= 40) {
-                        setJdError(null);
+                      setJobRole(e.target.value);
+                      if (e.target.value.trim().length >= 2) {
+                        setJobRoleError(null);
+                      }
+                    }}
+                    onBlur={() => {
+                      if (jobRole.trim().length > 0 && jobRole.trim().length < 2) {
+                        setJobRoleError("Enter at least 2 characters for Job Role.");
+                      }
+                    }}
+                    aria-invalid={jobRoleError ? "true" : "false"}
+                    aria-describedby={jobRoleError ? jobRoleErrorId : undefined}
+                    placeholder="e.g., Senior Software Engineer — Backend"
+                    className="ats-input w-full rounded-xl px-3 py-2.5 text-sm min-h-[44px]"
+                  />
+                  {jobRoleError && (
+                    <p
+                      id={jobRoleErrorId}
+                      className="mt-1 flex items-center gap-1.5 text-xs font-semibold"
+                      style={{ color: "var(--status-danger)" }}
+                    >
+                      <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>{jobRoleError}</span>
+                    </p>
+                  )}
+                </div>
+
+                {/* 2. Description / Overview */}
+                <div>
+                  <label
+                    htmlFor={`${formId}-job-overview`}
+                    className="block text-xs font-semibold mb-1"
+                  >
+                    Role Description{" "}
+                    <span className="font-normal text-[var(--text-muted)]">
+                      (Team, product context, domain)
+                    </span>
+                  </label>
+                  <textarea
+                    id={`${formId}-job-overview`}
+                    name="jobOverview"
+                    rows={2}
+                    value={jobOverview}
+                    onChange={(e) => setJobOverview(e.target.value)}
+                    placeholder="Brief overview of the team, product domain, and mission..."
+                    className="ats-input w-full rounded-xl p-2.5 text-sm leading-relaxed"
+                  />
+                </div>
+
+                {/* 3. Responsibilities */}
+                <div>
+                  <label
+                    htmlFor={`${formId}-job-resp`}
+                    className="block text-xs font-semibold mb-1"
+                  >
+                    Responsibilities
+                  </label>
+                  <textarea
+                    id={`${formId}-job-resp`}
+                    name="jobResponsibilities"
+                    rows={4}
+                    value={jobResponsibilities}
+                    onChange={(e) => setJobResponsibilities(e.target.value)}
+                    placeholder="- Architect scalable APIs and microservices&#10;- Collaborate across product & infra teams..."
+                    className="ats-input w-full rounded-xl p-2.5 text-sm leading-relaxed"
+                  />
+                </div>
+
+                {/* 4. Requirements & Qualifications */}
+                <div>
+                  <label
+                    htmlFor={`${formId}-job-req`}
+                    className="block text-xs font-semibold mb-1"
+                  >
+                    Requirements &amp; Qualifications{" "}
+                    <span aria-hidden="true">*</span>
+                  </label>
+                  <textarea
+                    ref={jobRequirementsRef}
+                    id={`${formId}-job-req`}
+                    name="jobRequirements"
+                    rows={4}
+                    required
+                    minLength={20}
+                    value={jobRequirements}
+                    onChange={(e) => {
+                      setJobRequirements(e.target.value);
+                      if (e.target.value.trim().length >= 20) {
+                        setJobRequirementsError(null);
                       }
                     }}
                     onBlur={() => {
                       if (
-                        jobDescription.trim().length > 0 &&
-                        jobDescription.trim().length < 40
+                        jobRequirements.trim().length > 0 &&
+                        jobRequirements.trim().length < 20
                       ) {
-                        setJdError(
-                          "Enter at least 40 characters for the Job Description."
+                        setJobRequirementsError(
+                          "Enter at least 20 characters for Requirements & Qualifications."
                         );
                       }
                     }}
-                    aria-invalid={jdError ? "true" : "false"}
+                    aria-invalid={jobRequirementsError ? "true" : "false"}
                     aria-describedby={
-                      jdError ? `${jdHintId} ${jdErrorId}` : jdHintId
+                      jobRequirementsError ? jobReqErrorId : undefined
                     }
-                    placeholder="Paste the complete target Job Description (responsibilities, required skills, years of experience)..."
-                    className="ats-input w-full rounded-xl p-3 text-sm leading-relaxed"
+                    placeholder="- 4+ years experience in TypeScript, React, Node.js, PostgreSQL&#10;- Experience with Docker, Kubernetes, CI/CD..."
+                    className="ats-input w-full rounded-xl p-2.5 text-sm leading-relaxed"
                   />
-                  {jdError && (
+                  {jobRequirementsError && (
                     <p
-                      id={jdErrorId}
-                      className="mt-1.5 flex items-center gap-1.5 text-xs font-semibold"
+                      id={jobReqErrorId}
+                      className="mt-1 flex items-center gap-1.5 text-xs font-semibold"
                       style={{ color: "var(--status-danger)" }}
                     >
-                      <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-                      <span>{jdError}</span>
+                      <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>{jobRequirementsError}</span>
                     </p>
                   )}
                 </div>
@@ -978,6 +1251,65 @@ export function AnalyzerDashboard() {
               </div>
             </div>
           </form>
+
+          {/* Live Pipeline Progress Stepper */}
+          {isAnalyzing && (
+            <div
+              aria-label="Live local analysis pipeline progress"
+              className="mt-6 rounded-xl ats-subtle p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold flex items-center gap-2">
+                  <RefreshCw
+                    className="h-3.5 w-3.5 animate-spin"
+                    aria-hidden="true"
+                  />
+                  Running locally on {selectedModel || "Ollama"}...
+                </span>
+                <span className="font-semibold tabular-nums text-[var(--text-muted)]">
+                  Elapsed: {Math.floor(elapsedSeconds / 60)}:
+                  {String(elapsedSeconds % 60).padStart(2, "0")}
+                </span>
+              </div>
+              <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+                {pipelineSteps.map((step) => (
+                  <li
+                    key={step.stage}
+                    className="rounded-lg bg-[var(--surface-card)] border border-[var(--border-default)] px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      {step.status === "done" ? (
+                        <CheckCircle2
+                          className="h-3.5 w-3.5 shrink-0"
+                          style={{ color: "var(--status-success)" }}
+                          aria-hidden="true"
+                        />
+                      ) : step.status === "running" ? (
+                        <RefreshCw
+                          className="h-3.5 w-3.5 shrink-0 animate-spin"
+                          style={{ color: "var(--accent)" }}
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <span
+                          className="inline-block h-2 w-2 rounded-full bg-[var(--border-default)] shrink-0 ml-0.5 mr-1"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="truncate">{step.label}</span>
+                    </span>
+                    {typeof step.elapsedMs === "number" && (
+                      <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
+                        {step.elapsedMs >= 1000
+                          ? `${(step.elapsedMs / 1000).toFixed(1)}s`
+                          : `${step.elapsedMs}ms`}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
         </section>
 
         {/* Results Dashboard */}
