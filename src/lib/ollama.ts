@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { Ollama } from "ollama";
+import http from "node:http";
+import https from "node:https";
+import { Ollama, type ChatRequest } from "ollama";
 import { z } from "zod";
 import { extractBulletPoints } from "./parser";
 import {
@@ -18,8 +20,122 @@ export const DEFAULT_EMBED_MODEL =
   process.env.OLLAMA_EMBED_MODEL || "nomic-embed-text";
 
 const KEEP_ALIVE = "30m";
+const OLLAMA_SOCKET_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes for CPU-only 8B models
 
-export const ollamaClient = new Ollama({ host: DEFAULT_OLLAMA_HOST });
+/**
+ * Custom Node http/https fetch adapter for Ollama to avoid undici's 300s HeadersTimeoutError
+ * when loading large models or running long CPU-only prompts.
+ */
+const localOllamaFetch: typeof fetch = (input, init) => {
+  const urlStr =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  const parsedUrl = new URL(urlStr);
+  const transport = parsedUrl.protocol === "https:" ? https : http;
+  const method = (init?.method ?? "GET").toUpperCase();
+
+  const headersObj: Record<string, string> = {};
+  if (init?.headers) {
+    const h = new Headers(init.headers);
+    h.forEach((value, key) => {
+      headersObj[key] = value;
+    });
+  }
+
+  return new Promise<Response>((resolve, reject) => {
+    const req = transport.request(
+      parsedUrl,
+      {
+        method,
+        headers: headersObj,
+        timeout: OLLAMA_SOCKET_TIMEOUT_MS,
+      },
+      (res) => {
+        const resHeaders = new Headers();
+        for (const [key, val] of Object.entries(res.headers)) {
+          if (Array.isArray(val)) {
+            for (const item of val) resHeaders.append(key, item);
+          } else if (typeof val === "string") {
+            resHeaders.set(key, val);
+          }
+        }
+
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            res.on("data", (chunk: Buffer) => {
+              controller.enqueue(new Uint8Array(chunk));
+            });
+            res.on("end", () => {
+              controller.close();
+            });
+            res.on("error", (err) => {
+              controller.error(err);
+            });
+          },
+          cancel() {
+            res.destroy();
+          },
+        });
+
+        resolve(
+          new Response(body, {
+            status: res.statusCode ?? 200,
+            statusText: res.statusMessage ?? "OK",
+            headers: resHeaders,
+          })
+        );
+      }
+    );
+
+    req.on("timeout", () => {
+      req.destroy(
+        new Error(
+          `Ollama request timed out after ${OLLAMA_SOCKET_TIMEOUT_MS / 1000}s.`
+        )
+      );
+    });
+    req.on("error", reject);
+
+    if (init?.signal) {
+      if (init.signal.aborted) {
+        req.destroy(new Error("Request aborted"));
+        return;
+      }
+      init.signal.addEventListener(
+        "abort",
+        () => {
+          req.destroy(new Error("Request aborted"));
+        },
+        { once: true }
+      );
+    }
+
+    if (init?.body !== undefined && init?.body !== null) {
+      if (typeof init.body === "string") {
+        req.write(init.body);
+      } else if (init.body instanceof ArrayBuffer) {
+        req.write(Buffer.from(init.body));
+      } else if (ArrayBuffer.isView(init.body)) {
+        req.write(
+          Buffer.from(
+            init.body.buffer,
+            init.body.byteOffset,
+            init.body.byteLength
+          )
+        );
+      }
+    }
+    req.end();
+  });
+};
+
+export const ollamaClient = new Ollama({
+  host: DEFAULT_OLLAMA_HOST,
+  fetch: localOllamaFetch,
+});
 
 interface CachedJdEntry {
   extracted: ExtractedData;
@@ -57,11 +173,9 @@ function stripThinkAndFences(raw: string): string {
 }
 
 function repairTruncatedJson(input: string): string {
-  // Trim trailing incomplete key/value after last comma if JSON was cut off mid-stream
   let trimmed = input.trim();
   if (!trimmed.startsWith("{")) return trimmed;
 
-  // Balance quotes if truncated inside a string
   let inString = false;
   let escaped = false;
   const stack: string[] = [];
@@ -87,7 +201,6 @@ function repairTruncatedJson(input: string): string {
   }
 
   if (inString) trimmed += "\"";
-  // Remove trailing dangling colon or comma before closing brackets
   trimmed = trimmed.replace(/,\s*$/, "").replace(/:\s*$/, ": null");
   while (stack.length > 0) {
     trimmed += stack.pop();
@@ -119,6 +232,26 @@ function setBoundedCache(key: string, value: CachedJdEntry): void {
 
 function isThinkingModel(model: string): boolean {
   return /^(?:qwen3|deepseek-r1|gpt-oss)/i.test(model);
+}
+
+/**
+ * Streams an Ollama chat request and buffers its message content so HTTP headers
+ * arrive immediately and never hit idle header timeouts on CPU inference.
+ */
+async function chatStreamToText(
+  request: Omit<ChatRequest, "stream">
+): Promise<string> {
+  const stream = await ollamaClient.chat({
+    ...request,
+    stream: true,
+  });
+  let content = "";
+  for await (const chunk of stream) {
+    if (chunk.message?.content) {
+      content += chunk.message.content;
+    }
+  }
+  return content;
 }
 
 export interface OllamaHealthReport {
@@ -229,7 +362,7 @@ export async function extractStructuredData(
         ].join(" ");
 
   const runChat = async (numPredict: number) =>
-    ollamaClient.chat({
+    chatStreamToText({
       model,
       format: jsonSchema,
       keep_alive: KEEP_ALIVE,
@@ -246,14 +379,15 @@ export async function extractStructuredData(
       ],
     });
 
-  let response = await runChat(900);
+  let content = await runChat(900);
   let parsed: z.infer<typeof ExtractedLlmSchema>;
   try {
-    parsed = parseJsonObject(response.message.content, ExtractedLlmSchema);
+    parsed = parseJsonObject(content, ExtractedLlmSchema);
   } catch {
-    response = await runChat(1400);
-    parsed = parseJsonObject(response.message.content, ExtractedLlmSchema);
+    content = await runChat(1400);
+    parsed = parseJsonObject(content, ExtractedLlmSchema);
   }
+
   return ExtractedDataSchema.parse({
     hard_skills: parsed.hard_skills.slice(0, 35),
     soft_skills: parsed.soft_skills.slice(0, 12),
@@ -325,6 +459,7 @@ export async function embedSkillList(
 
 /**
  * Retrieves or computes cached JD extraction, document embedding, and JD skill vectors.
+ * Runs sequentially on local Ollama to prevent single-slot CPU contention and model thrashing.
  */
 export async function getOrComputeJdArtifacts(
   jdText: string,
@@ -347,13 +482,22 @@ export async function getOrComputeJdArtifacts(
     };
   }
 
-  const [extracted, docVectors] = await Promise.all([
-    extractStructuredData(jdText, "jd", chatModel),
-    getEmbeddingsBatch([jdText.slice(0, 5500)], embedModel),
-  ]);
-
-  const skillVectors = await embedSkillList(extracted.hard_skills, embedModel);
-  const embedding = docVectors[0] ?? [];
+  const extracted = await extractStructuredData(jdText, "jd", chatModel);
+  const batchInputs = [
+    jdText.slice(0, 5500),
+    ...extracted.hard_skills
+      .map((s) => s.trim().slice(0, 120))
+      .filter(Boolean)
+      .slice(0, 45),
+  ];
+  const vectors = await getEmbeddingsBatch(batchInputs, embedModel);
+  const embedding = vectors[0] ?? [];
+  const skillVectors = new Map<string, number[]>();
+  const uniqueSkills = batchInputs.slice(1);
+  uniqueSkills.forEach((skill, idx) => {
+    const vec = vectors[idx + 1];
+    if (vec) skillVectors.set(skill, vec);
+  });
 
   setBoundedCache(key, {
     extracted,
@@ -397,7 +541,7 @@ export async function generateRewriteFeedback(params: {
     candidate_bullets: resumeData.bullet_points.slice(0, 8),
   };
 
-  const response = await ollamaClient.chat({
+  const content = await chatStreamToText({
     model,
     format: jsonSchema,
     keep_alive: KEEP_ALIVE,
@@ -425,10 +569,7 @@ export async function generateRewriteFeedback(params: {
     ],
   });
 
-  const parsed = parseJsonObject(
-    response.message.content,
-    RewriteFeedbackSchema
-  );
+  const parsed = parseJsonObject(content, RewriteFeedbackSchema);
   return {
     overall_verdict: parsed.overall_verdict,
     strengths: parsed.strengths.slice(0, 5),

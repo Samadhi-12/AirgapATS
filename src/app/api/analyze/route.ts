@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
   checkOllamaHealth,
-  embedSkillList,
   extractStructuredData,
   generateRewriteFeedback,
   getEmbeddingsBatch,
@@ -142,18 +141,36 @@ export async function POST(request: NextRequest) {
     const chatModel = health.resolvedChatModel;
     const embedModel = health.embedModel;
 
-    // Stage 2 & 3: Parallel Local Extraction + Embeddings + JD Cache
+    // Stage 2 & 3: Sequential LLM extraction + batched embeddings (prevents CPU slot thrashing)
     const extractStart = performance.now();
-    const [jdArtifacts, resumeData, resumeDocVectors] = await Promise.all([
-      getOrComputeJdArtifacts(jdText, chatModel, embedModel),
-      extractStructuredData(parsedResume.text, "resume", chatModel),
-      getEmbeddingsBatch([parsedResume.text.slice(0, 8000)], embedModel),
-    ]);
-
-    const resumeSkillVectors = await embedSkillList(
-      [...resumeData.hard_skills, ...resumeData.domain_keywords],
+    const jdArtifacts = await getOrComputeJdArtifacts(
+      jdText,
+      chatModel,
       embedModel
     );
+    const resumeData = await extractStructuredData(
+      parsedResume.text,
+      "resume",
+      chatModel
+    );
+
+    const resumeSkillList = Array.from(
+      new Set(
+        [...resumeData.hard_skills, ...resumeData.domain_keywords]
+          .map((s) => s.trim().slice(0, 120))
+          .filter(Boolean)
+      )
+    ).slice(0, 45);
+    const resumeVectors = await getEmbeddingsBatch(
+      [parsedResume.text.slice(0, 5500), ...resumeSkillList],
+      embedModel
+    );
+    const resumeDocVector = resumeVectors[0] ?? [];
+    const resumeSkillVectors = new Map<string, number[]>();
+    resumeSkillList.forEach((skill, idx) => {
+      const vec = resumeVectors[idx + 1];
+      if (vec) resumeSkillVectors.set(skill, vec);
+    });
     const extractEmbedMs = Math.round(performance.now() - extractStart);
 
     // Stage 4a: Deterministic Auditable Scoring
@@ -163,7 +180,7 @@ export async function POST(request: NextRequest) {
       jd: jdArtifacts.extracted,
       resumeText: parsedResume.text,
       jdText,
-      resumeVec: resumeDocVectors[0] ?? [],
+      resumeVec: resumeDocVector,
       jdVec: jdArtifacts.embedding,
       formatAudit,
       resumeSkillVectors,

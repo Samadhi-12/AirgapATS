@@ -149,6 +149,7 @@ export function AnalyzerDashboard() {
   const jdTextareaRef = useRef<HTMLTextAreaElement>(null);
   const resumeTextareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthLoading, setHealthLoading] = useState(true);
@@ -364,6 +365,9 @@ export function AnalyzerDashboard() {
       "Running local parsing, structured extraction, and semantic vector matching via Ollama..."
     );
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
       const payload = new FormData();
       if (inputMode === "file" && resumeFile) {
@@ -381,6 +385,7 @@ export function AnalyzerDashboard() {
       const response = await fetch("/api/analyze", {
         method: "POST",
         body: payload,
+        signal: controller.signal,
       });
 
       const data = await response.json();
@@ -415,13 +420,22 @@ export function AnalyzerDashboard() {
 
       void fetchHealth(selectedModel);
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "Failed to complete analysis.";
-      setServerError(msg);
-      setStatusMessage(`Analysis error: ${msg}`);
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setStatusMessage("Analysis canceled.");
+      } else {
+        const msg =
+          err instanceof Error ? err.message : "Failed to complete analysis.";
+        setServerError(msg);
+        setStatusMessage(`Analysis error: ${msg}`);
+      }
     } finally {
+      abortControllerRef.current = null;
       setIsAnalyzing(false);
     }
+  };
+
+  const handleCancelAnalysis = () => {
+    abortControllerRef.current?.abort();
   };
 
   const handleCopyRewrite = async (text: string, idx: number) => {
@@ -931,26 +945,37 @@ export function AnalyzerDashboard() {
                 </span>
               </label>
 
-              <button
-                type="submit"
-                disabled={isAnalyzing}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] text-[var(--accent-contrast)] px-6 py-3 text-sm font-bold shadow-sm hover:opacity-90 disabled:opacity-60 min-h-[48px] min-w-[210px]"
-              >
-                {isAnalyzing ? (
-                  <>
-                    <RefreshCw
-                      className="h-4 w-4 animate-spin"
-                      aria-hidden="true"
-                    />
-                    Analyzing Locally...
-                  </>
-                ) : (
-                  <>
-                    <Activity className="h-4 w-4" aria-hidden="true" />
-                    Run Explainable Analysis
-                  </>
+              <div className="flex flex-wrap items-center gap-3">
+                {isAnalyzing && (
+                  <button
+                    type="button"
+                    onClick={handleCancelAnalysis}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-default)] px-4 py-3 text-sm font-semibold hover:opacity-85 min-h-[48px]"
+                  >
+                    Cancel
+                  </button>
                 )}
-              </button>
+                <button
+                  type="submit"
+                  disabled={isAnalyzing}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] text-[var(--accent-contrast)] px-6 py-3 text-sm font-bold shadow-sm hover:opacity-90 disabled:opacity-60 min-h-[48px] min-w-[210px]"
+                >
+                  {isAnalyzing ? (
+                    <>
+                      <RefreshCw
+                        className="h-4 w-4 animate-spin"
+                        aria-hidden="true"
+                      />
+                      Analyzing Locally...
+                    </>
+                  ) : (
+                    <>
+                      <Activity className="h-4 w-4" aria-hidden="true" />
+                      Run Explainable Analysis
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </form>
         </section>
