@@ -59,7 +59,16 @@ export async function POST(request: NextRequest) {
       fileName = file.name || "resume";
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
-      parsedResume = await parseResumeFile(buffer, file.type, fileName);
+      try {
+        parsedResume = await parseResumeFile(buffer, file.type, fileName);
+      } catch (parseErr) {
+        const msg =
+          parseErr instanceof Error
+            ? parseErr.message
+            : "Failed to parse uploaded file.";
+        const status = /empty|limit|unsupported/i.test(msg) ? 400 : 422;
+        return NextResponse.json({ error: msg }, { status });
+      }
     } else if (
       typeof pastedResume === "string" &&
       pastedResume.trim().length > 0
@@ -177,12 +186,16 @@ export async function POST(request: NextRequest) {
     };
 
     if (includeRewrites) {
-      feedback = await generateRewriteFeedback({
-        resumeData,
-        jdData: jdArtifacts.extracted,
-        score,
-        model: chatModel,
-      });
+      try {
+        feedback = await generateRewriteFeedback({
+          resumeData,
+          jdData: jdArtifacts.extracted,
+          score,
+          model: chatModel,
+        });
+      } catch (rewriteErr) {
+        console.warn("Rewrite coaching pass failed, using deterministic summary:", rewriteErr);
+      }
     }
     const feedbackMs = Math.round(performance.now() - feedbackStart);
     const totalMs = Math.round(performance.now() - totalStart);

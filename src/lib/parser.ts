@@ -191,8 +191,10 @@ export async function parseResumeFile(
         totalTextLength > 0 ? totalInvisible / totalTextLength : 0;
 
       const isLikelyScanned =
-        totalTextLength < 120 ||
-        (maxImageCoverage > 0.7 && totalTextLength < 400);
+        (imageCount > 0 &&
+          (totalTextLength < 120 ||
+            (maxImageCoverage > 0.7 && totalTextLength < 400))) ||
+        totalTextLength < 40;
 
       const firstPageItems = itemsResult.items[0] ?? [];
       const multiColumnRisk = detectMultiColumnLayout(firstPageItems);

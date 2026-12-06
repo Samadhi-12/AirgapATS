@@ -220,6 +220,19 @@ progress.pillar-bar {
   --progress-bar-fill: var(--accent);
 }
 
+progress.pillar-bar[data-tier="strong"] {
+  --progress-bar-fill: var(--status-success);
+}
+progress.pillar-bar[data-tier="competitive"] {
+  --progress-bar-fill: var(--accent);
+}
+progress.pillar-bar[data-tier="needs-tailoring"] {
+  --progress-bar-fill: var(--status-warning);
+}
+progress.pillar-bar[data-tier="low"] {
+  --progress-bar-fill: var(--status-danger);
+}
+
 progress.pillar-bar::-webkit-progress-bar {
   background: transparent;
 }

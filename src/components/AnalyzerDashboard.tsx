@@ -260,6 +260,43 @@ export function AnalyzerDashboard() {
     [resumeText]
   );
 
+  const handleSelectFile = (file: File | null) => {
+    if (!file) {
+      setResumeFile(null);
+      return;
+    }
+    const lower = file.name.toLowerCase();
+    const validExt =
+      lower.endsWith(".pdf") ||
+      lower.endsWith(".docx") ||
+      lower.endsWith(".txt") ||
+      lower.endsWith(".md");
+    const validMime =
+      file.type === "application/pdf" ||
+      file.type.includes("wordprocessingml") ||
+      file.type.startsWith("text/");
+
+    if (!validExt && !validMime) {
+      setResumeFile(null);
+      setResumeError(
+        "Unsupported file format. Please choose a PDF, DOCX, TXT, or MD file."
+      );
+      return;
+    }
+    if (file.size === 0) {
+      setResumeFile(null);
+      setResumeError("Selected file is empty.");
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setResumeFile(null);
+      setResumeError("Selected file exceeds the 10 MB limit.");
+      return;
+    }
+    setResumeFile(file);
+    setResumeError(null);
+  };
+
   const handleLoadSample = () => {
     setInputMode("text");
     setResumeFile(null);
@@ -642,11 +679,8 @@ export function AnalyzerDashboard() {
                       onDrop={(e) => {
                         e.preventDefault();
                         setIsDragging(false);
-                        const dropped = e.dataTransfer.files?.[0];
-                        if (dropped) {
-                          setResumeFile(dropped);
-                          setResumeError(null);
-                        }
+                        const dropped = e.dataTransfer.files?.[0] ?? null;
+                        if (dropped) handleSelectFile(dropped);
                       }}
                       className={`rounded-xl border-2 border-dashed p-6 text-center transition ${
                         isDragging
@@ -677,8 +711,7 @@ export function AnalyzerDashboard() {
                         }
                         onChange={(e) => {
                           const picked = e.target.files?.[0] ?? null;
-                          setResumeFile(picked);
-                          if (picked) setResumeError(null);
+                          handleSelectFile(picked);
                         }}
                         className="block w-full text-xs text-[var(--text-muted)] file:mr-3 file:rounded-lg file:border file:border-[var(--border-default)] file:bg-[var(--surface-subtle)] file:px-3 file:py-2 file:text-xs file:font-semibold"
                       />
@@ -1102,6 +1135,15 @@ export function AnalyzerDashboard() {
                             <progress
                               value={pillar.rawScore}
                               max={100}
+                              data-tier={
+                                pillar.rawScore >= 80
+                                  ? "strong"
+                                  : pillar.rawScore >= 60
+                                    ? "competitive"
+                                    : pillar.rawScore >= 45
+                                      ? "needs-tailoring"
+                                      : "low"
+                              }
                               aria-label={`${pillar.label}: ${pillar.rawScore} out of 100`}
                               className="pillar-bar"
                             />

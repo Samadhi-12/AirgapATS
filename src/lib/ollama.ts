@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { Ollama } from "ollama";
 import { z } from "zod";
+import { extractBulletPoints } from "./parser";
 import {
   ExtractedDataSchema,
   ExtractedLlmSchema,
@@ -8,7 +9,6 @@ import {
   type ExtractedData,
   type RewriteFeedback,
 } from "./schemas";
-import { extractBulletPoints } from "./parser";
 import type { AtsScoreResult } from "./scorer";
 
 export const DEFAULT_OLLAMA_HOST =
@@ -48,7 +48,61 @@ function stripThinkAndFences(raw: string): string {
   if (fenceMatch?.[1]) {
     return fenceMatch[1].trim();
   }
+  const firstBrace = withoutThink.indexOf("{");
+  const lastBrace = withoutThink.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return withoutThink.slice(firstBrace, lastBrace + 1);
+  }
   return withoutThink;
+}
+
+function repairTruncatedJson(input: string): string {
+  // Trim trailing incomplete key/value after last comma if JSON was cut off mid-stream
+  let trimmed = input.trim();
+  if (!trimmed.startsWith("{")) return trimmed;
+
+  // Balance quotes if truncated inside a string
+  let inString = false;
+  let escaped = false;
+  const stack: string[] = [];
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
+      if (ch === "{") stack.push("}");
+      else if (ch === "[") stack.push("]");
+      else if (ch === "}" || ch === "]") stack.pop();
+    }
+  }
+
+  if (inString) trimmed += "\"";
+  // Remove trailing dangling colon or comma before closing brackets
+  trimmed = trimmed.replace(/,\s*$/, "").replace(/:\s*$/, ": null");
+  while (stack.length > 0) {
+    trimmed += stack.pop();
+  }
+  return trimmed;
+}
+
+function parseJsonObject<T>(raw: string, schema: z.ZodType<T>): T {
+  const cleaned = stripThinkAndFences(raw);
+  try {
+    return schema.parse(JSON.parse(cleaned));
+  } catch {
+    const repaired = repairTruncatedJson(cleaned);
+    return schema.parse(JSON.parse(repaired));
+  }
 }
 
 function hashKey(parts: string[]): string {
@@ -61,6 +115,10 @@ function setBoundedCache(key: string, value: CachedJdEntry): void {
     if (oldestKey) jdCache.delete(oldestKey);
   }
   jdCache.set(key, value);
+}
+
+function isThinkingModel(model: string): boolean {
+  return /^(?:qwen3|deepseek-r1|gpt-oss)/i.test(model);
 }
 
 export interface OllamaHealthReport {
@@ -143,10 +201,6 @@ export async function checkOllamaHealth(
   }
 }
 
-function isThinkingModel(model: string): boolean {
-  return /^(?:qwen3|deepseek-r1|gpt-oss)/i.test(model);
-}
-
 /**
  * Extracts structured ATS entities using Ollama constrained JSON decoding + Zod v4 validation.
  */
@@ -166,51 +220,85 @@ export async function extractStructuredData(
           "You are a precision ATS Resume Parser.",
           "Extract structured candidate data strictly from the provided resume text.",
           "Normalize technical skill names (e.g., 'React.js' -> 'React', 'PostgreSQL/Postgres' -> 'PostgreSQL').",
-          "Keep hard_skills and soft_skills distinct and concise. Never invent skills, degrees, or years not supported by the text. Return valid JSON only.",
+          "List up to 20 concise hard_skills, up to 6 soft_skills, and up to 12 domain_keywords. Never invent skills, degrees, or years not supported by the text. Return complete, valid JSON only.",
         ].join(" ")
       : [
           "You are a precision ATS Job Description Parser.",
-          "Extract required and preferred technical skills, domain keywords, years of experience, target job titles, and education requirements strictly from the job description.",
-          "Normalize technical skill names consistently. Return valid JSON only.",
+          "Extract required and preferred technical skills (up to 20), domain keywords (up to 12), years of experience, target job titles, and education requirements strictly from the job description.",
+          "Normalize technical skill names consistently. Return complete, valid JSON only.",
         ].join(" ");
 
-  const response = await ollamaClient.chat({
-    model,
-    format: jsonSchema,
-    keep_alive: KEEP_ALIVE,
-    ...(isThinkingModel(model) ? { think: false } : {}),
-    options: { temperature: 0, num_ctx: 4096, num_predict: 1500 },
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: text.slice(0, 12000) },
-    ],
-  });
+  const runChat = async (numPredict: number) =>
+    ollamaClient.chat({
+      model,
+      format: jsonSchema,
+      keep_alive: KEEP_ALIVE,
+      ...(isThinkingModel(model) ? { think: false } : {}),
+      options: {
+        temperature: 0,
+        num_ctx: 4096,
+        num_predict: numPredict,
+        repeat_penalty: 1.15,
+      },
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: text.slice(0, 12000) },
+      ],
+    });
 
-  const cleaned = stripThinkAndFences(response.message.content);
-  const parsed = ExtractedLlmSchema.parse(JSON.parse(cleaned));
+  let response = await runChat(900);
+  let parsed: z.infer<typeof ExtractedLlmSchema>;
+  try {
+    parsed = parseJsonObject(response.message.content, ExtractedLlmSchema);
+  } catch {
+    response = await runChat(1400);
+    parsed = parseJsonObject(response.message.content, ExtractedLlmSchema);
+  }
   return ExtractedDataSchema.parse({
-    ...parsed,
+    hard_skills: parsed.hard_skills.slice(0, 35),
+    soft_skills: parsed.soft_skills.slice(0, 12),
+    years_of_experience: Math.min(60, Math.max(0, parsed.years_of_experience)),
+    job_titles: parsed.job_titles.slice(0, 10),
+    education: parsed.education.slice(0, 8),
+    domain_keywords: parsed.domain_keywords.slice(0, 20),
+    seniority_level: parsed.seniority_level,
     bullet_points: extractBulletPoints(text),
   });
 }
 
 /**
  * Generates embeddings in a single batched local Ollama request.
+ * Clamps inputs to stay safely within nomic-embed-text's 2048-token context window.
  */
 export async function getEmbeddingsBatch(
   inputs: string[],
   embedModel = DEFAULT_EMBED_MODEL
 ): Promise<number[][]> {
-  const sanitized = inputs.map((item) => item.trim()).filter(Boolean);
+  const sanitized = inputs
+    .map((item) => item.trim().slice(0, 5500))
+    .filter(Boolean);
   if (sanitized.length === 0) return [];
 
-  const response = await ollamaClient.embed({
-    model: embedModel,
-    input: sanitized,
-    keep_alive: KEEP_ALIVE,
-  });
-
-  return response.embeddings;
+  try {
+    const response = await ollamaClient.embed({
+      model: embedModel,
+      input: sanitized,
+      keep_alive: KEEP_ALIVE,
+    });
+    return response.embeddings;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "";
+    if (/context|length|token/i.test(message)) {
+      const shorter = sanitized.map((item) => item.slice(0, 3000));
+      const retry = await ollamaClient.embed({
+        model: embedModel,
+        input: shorter,
+        keep_alive: KEEP_ALIVE,
+      });
+      return retry.embeddings;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -221,7 +309,7 @@ export async function embedSkillList(
   embedModel = DEFAULT_EMBED_MODEL
 ): Promise<Map<string, number[]>> {
   const unique = Array.from(
-    new Set(skills.map((s) => s.trim()).filter(Boolean))
+    new Set(skills.map((s) => s.trim().slice(0, 120)).filter(Boolean))
   ).slice(0, 45);
   const map = new Map<string, number[]>();
   if (unique.length === 0) return map;
@@ -261,7 +349,7 @@ export async function getOrComputeJdArtifacts(
 
   const [extracted, docVectors] = await Promise.all([
     extractStructuredData(jdText, "jd", chatModel),
-    getEmbeddingsBatch([jdText.slice(0, 8000)], embedModel),
+    getEmbeddingsBatch([jdText.slice(0, 5500)], embedModel),
   ]);
 
   const skillVectors = await embedSkillList(extracted.hard_skills, embedModel);
@@ -314,7 +402,12 @@ export async function generateRewriteFeedback(params: {
     format: jsonSchema,
     keep_alive: KEEP_ALIVE,
     ...(isThinkingModel(model) ? { think: false } : {}),
-    options: { temperature: 0.2, num_ctx: 4096, num_predict: 1500 },
+    options: {
+      temperature: 0.2,
+      num_ctx: 4096,
+      num_predict: 1000,
+      repeat_penalty: 1.15,
+    },
     messages: [
       {
         role: "system",
@@ -332,12 +425,18 @@ export async function generateRewriteFeedback(params: {
     ],
   });
 
-  const cleaned = stripThinkAndFences(response.message.content);
-  const parsed = JSON.parse(cleaned);
-  return RewriteFeedbackSchema.parse(parsed);
+  const parsed = parseJsonObject(
+    response.message.content,
+    RewriteFeedbackSchema
+  );
+  return {
+    overall_verdict: parsed.overall_verdict,
+    strengths: parsed.strengths.slice(0, 5),
+    priority_gaps: parsed.priority_gaps.slice(0, 5),
+    rewrite_suggestions: parsed.rewrite_suggestions.slice(0, 4),
+  };
 }
 
 export function getJdCacheStats(): { entries: number; maxEntries: number } {
   return { entries: jdCache.size, maxEntries: MAX_JD_CACHE_ENTRIES };
 }
-
